@@ -1,0 +1,4 @@
+gravity_sim
+*.o
+*.dSYM/
+.DS_Store
