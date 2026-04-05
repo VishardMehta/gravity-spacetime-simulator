@@ -1,22 +1,19 @@
-/*
- * ╔═══════════════════════════════════════════════════════════════╗
- * ║      3D GRAVITY SPACETIME MESH SIMULATOR v2                  ║
- * ║   Collisions • Real Planets • Adaptive Mesh • Better UI     ║
- * ╚═══════════════════════════════════════════════════════════════╝
- *
- * Controls:
- *   LEFT DRAG       - Rotate camera
- *   MIDDLE DRAG     - Pan camera
- *   RIGHT CLICK     - Place selected celestial body
- *   SCROLL          - Zoom in/out
- *   TAB / SHIFT+TAB - Cycle through body catalog
- *   SPACE           - Pause / Resume physics
- *   F1-F4           - Preset scenarios
- *   R               - Reset all
- *   C               - Clear trails
- *   T               - Toggle trails
- *   ESC / Q         - Quit
- */
+// 3D gravity spacetime simulator
+// renders a wireframe mesh that warps based on gravitational potential
+// bodies interact via n-body gravity, can collide and merge
+//
+// controls:
+//   left drag - rotate camera
+//   middle drag - pan
+//   right click - place body
+//   scroll - zoom
+//   arrows - orbit camera
+//   wasd - pan
+//   tab/shift+tab - cycle body selection
+//   space - pause
+//   f1-f4 - presets
+//   r - reset, t - trails, c - clear trails
+//   esc/q - quit
 
 #include <SDL2/SDL.h>
 #include <cmath>
@@ -27,7 +24,7 @@
 #include <cstdio>
 #include <string>
 
-// ─────────────────────── Constants ───────────────────────────────
+// window and sim constants
 static const int WIDTH  = 1400;
 static const int HEIGHT = 900;
 static const double PI  = 3.14159265358979323846;
@@ -42,7 +39,7 @@ static const double G_CONST = 0.5;
 static const double DT      = 0.014;
 static const int MAX_TRAIL   = 500;
 
-// ─────────────────────── 3D Math ─────────────────────────────────
+// basic 3d vector math
 struct Vec3 {
     double x, y, z;
     Vec3(double x=0,double y=0,double z=0):x(x),y(y),z(z){}
@@ -64,7 +61,7 @@ struct Vec2 {
     double lengthSq()const{return x*x+y*y;}
 };
 
-// ─────────────────────── Camera ──────────────────────────────────
+// camera - orbits around a target point
 struct Camera {
     double theta, phi, distance;
     Vec3 target;
@@ -108,10 +105,10 @@ struct Camera {
     }
 };
 
-// ─────────────────────── Color ───────────────────────────────────
+
 struct Color4 { Uint8 r,g,b,a; };
 
-// ─────────────────── Celestial Body Catalog ──────────────────────
+// all the bodies you can place (masses scaled for visual effect, not real ratios)
 struct CelestialDef {
     const char* name;
     double mass;      // Simulation mass
@@ -140,7 +137,7 @@ static const CelestialDef CATALOG[] = {
 };
 static const int CATALOG_SIZE = sizeof(CATALOG)/sizeof(CATALOG[0]);
 
-// ─────────────────────── Body ────────────────────────────────────
+
 struct Body {
     Vec2 pos, vel;
     double mass, radius;
@@ -154,7 +151,7 @@ struct Body {
          color(def.color),glowColor(def.glowColor),name(def.name),alive(true){}
 };
 
-// ─────────────────── Stars ───────────────────────────────────────
+// background star field
 struct Star { int x,y; Uint8 br; double spd, ph; };
 void initStars(std::vector<Star>& s,int n){
     s.resize(n);
@@ -166,7 +163,7 @@ void initStars(std::vector<Star>& s,int n){
     }
 }
 
-// ─────────────────── Drawing ─────────────────────────────────────
+// drawing helpers
 void fillCircle(SDL_Renderer*r,int cx,int cy,int rad,Color4 c){
     SDL_SetRenderDrawBlendMode(r,SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(r,c.r,c.g,c.b,c.a);
@@ -237,7 +234,7 @@ void drawAccretionDisk(SDL_Renderer*r,int cx,int cy,int rad,double time){
     SDL_SetRenderDrawBlendMode(r,SDL_BLENDMODE_BLEND);
 }
 
-// ─────────── Bitmap Text (no SDL_ttf needed) ─────────────────────
+// bitmap font - renders text without needing SDL_ttf
 static const char DIGITS[10][5][4]={
     {"###","# #","# #","# #","###"},
     {" # "," # "," # "," # "," # "},
@@ -350,19 +347,17 @@ int drawText(SDL_Renderer*r,const char*txt,int x,int y,int s,Color4 c){
     return cx-x; // width
 }
 
-// Shadow text for visibility - draws black outline then colored text
+// draws text with a black outline so its readable on any background
 void drawTextShadow(SDL_Renderer*r,const char*txt,int x,int y,int s,Color4 c){
     Color4 shadow={0,0,0,200};
-    // Draw shadow offsets
     drawText(r,txt,x+1,y+1,s,shadow);
     drawText(r,txt,x-1,y-1,s,shadow);
     drawText(r,txt,x+1,y-1,s,shadow);
     drawText(r,txt,x-1,y+1,s,shadow);
-    // Draw main text
     drawText(r,txt,x,y,s,c);
 }
 
-// ─────── Raw gravitational potential (no scaling) ────────────────
+// raw gravitational potential at a point
 double computeRawPotential(double wx,double wz,const std::vector<Body>&bodies){
     double potential=0;
     for(const auto&b:bodies){
@@ -374,15 +369,15 @@ double computeRawPotential(double wx,double wz,const std::vector<Body>&bodies){
     return potential;
 }
 
-// ─────── Normalize mesh: always keep wells at fixed visual depth ─
-// Instead of a global scale factor, we compute all raw potentials
-// then normalize so the deepest point is always TARGET_DEPTH.
-static const double TARGET_DEPTH = -7.0;  // How deep the deepest well looks
+// the trick to keeping wells visible: compute all potentials first,
+// then normalize so the deepest well is always the same visual depth.
+// without this, adding more mass just makes everything sink uniformly.
+static const double TARGET_DEPTH = -7.0;
 
 void computeNormalizedMesh(std::vector<Vec3>& meshV, int meshN,
     double halfMesh, double step, const std::vector<Body>& bodies)
 {
-    // Pass 1: compute raw potentials
+    // first pass: get raw potentials and find the range
     double minPot = 0, maxPot = 0;
     for(int i=0;i<meshN;i++){
         for(int j=0;j<meshN;j++){
@@ -394,40 +389,37 @@ void computeNormalizedMesh(std::vector<Vec3>& meshV, int meshN,
             if(pot>maxPot) maxPot=pot;
         }
     }
-    // Pass 2: normalize so deepest = TARGET_DEPTH, flat = 0
+    // second pass: subtract the background potential (avg of corners)
+    // so we see relative curvature, not everything sinking together
     double range = maxPot - minPot;
-    if(range < 0.01) range = 1.0; // avoid div by zero when no bodies
-    // Subtract the "background" potential (the edge average) so the mesh
-    // shows relative curvature, not absolute offset
-    // Edge potential = potential at corners (far from bodies)
+    if(range < 0.01) range = 1.0;
     double edgePot = (meshV[0].y + meshV[meshN-1].y +
                       meshV[(meshN-1)*meshN].y + meshV[(meshN-1)*meshN+meshN-1].y) / 4.0;
     for(int i=0;i<meshN;i++){
         for(int j=0;j<meshN;j++){
             int idx=i*meshN+j;
-            double relPot = meshV[idx].y - edgePot; // relative to flat edges
-            // Scale so the deepest relative well = TARGET_DEPTH
+            double relPot = meshV[idx].y - edgePot;
             double minRel = minPot - edgePot;
             double scale = (std::abs(minRel) > 0.01) ? TARGET_DEPTH / minRel : 1.0;
-            scale = std::min(scale, 8.0); // cap so small masses still show
+            scale = std::min(scale, 8.0);
             double wy = relPot * scale;
-            wy = std::max(wy, -10.0); // hard clamp
+            wy = std::max(wy, -10.0);
             meshV[idx].y = wy;
         }
     }
 }
 
-// Helper to get mesh Y at arbitrary point (for trails/bodies)
+// interpolate mesh height at any point (for positioning bodies/trails on the surface)
 double getMeshYAtPoint(double wx, double wz, const std::vector<Vec3>& meshV,
     int meshN, double halfMesh, double step)
 {
-    // Find grid cell
+
     double fx = (wx + halfMesh) / step;
     double fz = (wz + halfMesh) / step;
     int ix = (int)fx, iz = (int)fz;
     if(ix<0)ix=0; if(ix>=meshN-1)ix=meshN-2;
     if(iz<0)iz=0; if(iz>=meshN-1)iz=meshN-2;
-    // Bilinear interpolation
+    // bilinear interp
     double tx = fx - ix, tz = fz - iz;
     tx=std::max(0.0,std::min(1.0,tx));
     tz=std::max(0.0,std::min(1.0,tz));
@@ -438,7 +430,7 @@ double getMeshYAtPoint(double wx, double wz, const std::vector<Vec3>& meshV,
     return y00*(1-tx)*(1-tz) + y10*tx*(1-tz) + y01*(1-tx)*tz + y11*tx*tz;
 }
 
-// ─────────────────── Collision / Merge ────────────────────────────
+// collision detection - when bodies overlap, merge them
 void processCollisions(std::vector<Body>&bodies){
     for(size_t i=0;i<bodies.size();i++){
         if(!bodies[i].alive) continue;
@@ -447,25 +439,24 @@ void processCollisions(std::vector<Body>&bodies){
             Vec2 diff=bodies[j].pos-bodies[i].pos;
             double dist=diff.length();
             double collisionDist=bodies[i].radius+bodies[j].radius;
-            if(dist<collisionDist*1.5){
+            if(dist<collisionDist*1.5){ // close enough to merge
                 // Merge: conserve momentum, add masses
-                Body& bigger = bodies[i].mass >= bodies[j].mass ? bodies[i] : bodies[j];
+                Body& bigger  = bodies[i].mass >= bodies[j].mass ? bodies[i] : bodies[j];
                 Body& smaller = bodies[i].mass >= bodies[j].mass ? bodies[j] : bodies[i];
 
-                // Conservation of momentum: p = m1*v1 + m2*v2
+                // conserve momentum
                 double totalMass = bigger.mass + smaller.mass;
                 Vec2 newVel = (bigger.vel*bigger.mass + smaller.vel*smaller.mass) * (1.0/totalMass);
 
                 bigger.vel = newVel;
                 bigger.mass = totalMass;
-                // Grow radius (cube root for volume conservation)
+                // grow radius (volume conservation)
                 bigger.radius = std::pow(
                     std::pow(bigger.radius,3.0) + std::pow(smaller.radius,3.0), 1.0/3.0);
 
-                // Update name
+                // if the smaller one was significant, blend the names and colors
                 if(smaller.mass > bigger.mass * 0.3){
                     bigger.name = bigger.name + "+" + smaller.name;
-                    // Blend colors
                     double t = smaller.mass / totalMass;
                     bigger.color.r = (Uint8)(bigger.color.r*(1-t) + smaller.color.r*t);
                     bigger.color.g = (Uint8)(bigger.color.g*(1-t) + smaller.color.g*t);
@@ -479,13 +470,13 @@ void processCollisions(std::vector<Body>&bodies){
             }
         }
     }
-    // Remove dead bodies
+    // clean up dead ones
     bodies.erase(
         std::remove_if(bodies.begin(),bodies.end(),[](const Body&b){return !b.alive;}),
         bodies.end());
 }
 
-// ─────────────── Collision flash effect ──────────────────────────
+// visual flash when stuff collides
 struct FlashEffect {
     Vec2 pos;
     double life;    // 0..1
@@ -494,11 +485,11 @@ struct FlashEffect {
     Color4 color;
 };
 
-// ─────────────────── Presets ─────────────────────────────────────
+// preset scenarios
 void presetInnerSolarSystem(std::vector<Body>&bodies){
     bodies.clear();
-    bodies.push_back(Body(Vec2(0,0),Vec2(0,0),CATALOG[0])); // Sun
-    // Mercury, Venus, Earth, Mars
+    bodies.push_back(Body(Vec2(0,0),Vec2(0,0),CATALOG[0]));
+    // inner planets
     int planets[]={1,2,3,5};
     double orbits[]={2.0,3.2,4.5,6.0};
     for(int i=0;i<4;i++){
@@ -508,7 +499,7 @@ void presetInnerSolarSystem(std::vector<Body>&bodies){
         Vec2 vel(-v*std::sin(angle),v*std::cos(angle));
         bodies.push_back(Body(pos,vel,CATALOG[planets[i]]));
     }
-    // Moon orbiting Earth
+    // add the moon around earth
     Body& earth = bodies[3];
     double moonDist = 0.4;
     double moonAngle = (rand()%360)*PI/180.0;
@@ -520,8 +511,8 @@ void presetInnerSolarSystem(std::vector<Body>&bodies){
 
 void presetFullSolarSystem(std::vector<Body>&bodies){
     bodies.clear();
-    bodies.push_back(Body(Vec2(0,0),Vec2(0,0),CATALOG[0])); // Sun
-    int planets[]={1,2,3,5,6,7,8,9}; // Mercury..Neptune
+    bodies.push_back(Body(Vec2(0,0),Vec2(0,0),CATALOG[0]));
+    int planets[]={1,2,3,5,6,7,8,9};
     double orbits[]={1.5,2.5,3.5,4.8,6.5,8.0,9.5,11.0};
     for(int i=0;i<8;i++){
         double angle=(rand()%360)*PI/180.0;
@@ -534,8 +525,8 @@ void presetFullSolarSystem(std::vector<Body>&bodies){
 
 void presetBlackHoleSystem(std::vector<Body>&bodies){
     bodies.clear();
-    bodies.push_back(Body(Vec2(0,0),Vec2(0,0),CATALOG[10])); // Black hole
-    // Orbiting debris
+    bodies.push_back(Body(Vec2(0,0),Vec2(0,0),CATALOG[10]));
+    // throw some stuff around it
     for(int i=0;i<12;i++){
         double angle=(rand()%360)*PI/180.0;
         double dist=2.0+(rand()%60)/10.0;
@@ -549,10 +540,10 @@ void presetBlackHoleSystem(std::vector<Body>&bodies){
 
 void presetCollisionCourse(std::vector<Body>&bodies){
     bodies.clear();
-    // Two big bodies heading toward each other
-    bodies.push_back(Body(Vec2(-6,0),Vec2(0.8,0.1),CATALOG[0]));   // Sun
+    // two stars on a collision course
+    bodies.push_back(Body(Vec2(-6,0),Vec2(0.8,0.1),CATALOG[0]));
     bodies.push_back(Body(Vec2(6,0),Vec2(-0.8,-0.1),CATALOG[12])); // Red Dwarf
-    // Some planets around each
+    // some planets orbiting each one
     for(int i=0;i<3;i++){
         double angle=(rand()%360)*PI/180.0;
         double dist=1.2+i*0.8;
@@ -571,7 +562,7 @@ void presetCollisionCourse(std::vector<Body>&bodies){
     }
 }
 
-// ══════════════════════ MAIN ═════════════════════════════════════
+
 int main(int argc,char*argv[]){
     (void)argc;(void)argv;
     srand((unsigned)time(nullptr));
@@ -605,16 +596,11 @@ int main(int argc,char*argv[]){
 
     presetInnerSolarSystem(bodies);
 
-    SDL_Log("╔══════════════════════════════════════════════════╗");
-    SDL_Log("║   3D Gravity Spacetime Mesh v2 - Running!       ║");
-    SDL_Log("╠══════════════════════════════════════════════════╣");
-    SDL_Log("║  LEFT DRAG   - Rotate    MIDDLE DRAG - Pan      ║");
-    SDL_Log("║  RIGHT CLICK - Place body  SCROLL - Zoom        ║");
-    SDL_Log("║  TAB / SHIFT+TAB - Cycle catalog                ║");
-    SDL_Log("║  SPACE - Pause   F1-F4 - Presets   R - Reset    ║");
-    SDL_Log("║  T - Trails      C - Clear trails               ║");
-    SDL_Log("║  ESC / Q - Quit                                 ║");
-    SDL_Log("╚══════════════════════════════════════════════════╝");
+    SDL_Log("gravity sim running");
+    SDL_Log("  left drag = rotate, middle drag = pan, right click = place body");
+    SDL_Log("  arrows = orbit cam, wasd = pan cam, scroll = zoom");
+    SDL_Log("  tab = cycle bodies, space = pause, f1-f4 = presets");
+    SDL_Log("  r = reset, t = trails, c = clear, esc = quit");
 
     while(running){
         SDL_Event ev;
@@ -698,9 +684,9 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── Physics ────
+        // physics step
         if(!paused){
-            // Gravity
+            // gravity forces
             std::vector<Vec2> forces(bodies.size(),Vec2(0,0));
             for(size_t i=0;i<bodies.size();i++){
                 for(size_t j=i+1;j<bodies.size();j++){
@@ -722,14 +708,13 @@ int main(int argc,char*argv[]){
                     bodies[i].trail.erase(bodies[i].trail.begin());
             }
 
-            // Collisions - check for merges
+            // check for collisions
             size_t prevCount=bodies.size();
             processCollisions(bodies);
-            // Create flash effects for collisions
+            // flash effect when something merged
             if(bodies.size()<prevCount){
-                // Find approximate collision locations from remaining bodies
                 for(auto&b:bodies){
-                    // Flash at merged body position
+
                     FlashEffect f;
                     f.pos=b.pos;f.life=1.0;f.maxLife=1.0;
                     f.radius=b.radius*8;
@@ -738,13 +723,13 @@ int main(int argc,char*argv[]){
                 }
             }
 
-            // Remove far bodies
+            // kill anything that flew way off screen
             double hm=MESH_SIZE*0.5+5;
             bodies.erase(std::remove_if(bodies.begin(),bodies.end(),[hm](const Body&b){
                 return std::abs(b.pos.x)>hm||std::abs(b.pos.y)>hm;
             }),bodies.end());
 
-            // Update flashes
+
             for(auto&f:flashes) f.life-=DT*1.5;
             flashes.erase(std::remove_if(flashes.begin(),flashes.end(),
                 [](const FlashEffect&f){return f.life<=0;}),flashes.end());
@@ -752,7 +737,7 @@ int main(int argc,char*argv[]){
             simTime+=DT;
         }
 
-        // ──── Compute normalized mesh (always shows wells) ────
+        // recompute mesh
         double halfM=MESH_SIZE*0.5;
         double step=MESH_SIZE/MESH_RES;
         computeNormalizedMesh(meshV, meshN, halfM, step, bodies);
@@ -762,15 +747,15 @@ int main(int argc,char*argv[]){
                 meshVis[idx]=camera.project(meshV[idx],meshSx[idx],meshSy[idx],meshD[idx]);
             }
 
-        // ──── Rendering ────
-        // Background gradient
+        // render
+        // background gradient
         for(int y=0;y<HEIGHT;y++){
             double t=(double)y/HEIGHT;
             SDL_SetRenderDrawColor(renderer,(Uint8)(3+6*t),(Uint8)(2+4*t),(Uint8)(15+10*(1-t)),255);
             SDL_RenderDrawLine(renderer,0,y,WIDTH,y);
         }
 
-        // Stars
+        // stars
         SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
         for(auto&s:stars){
             double tw=0.5+0.5*std::sin(simTime*s.spd+s.ph);
@@ -784,7 +769,7 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── Mesh wireframe ────
+        // draw the mesh wireframe
         SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
         auto meshColor=[&](int idx1,int idx2)->void{
             double avgY=(meshV[idx1].y+meshV[idx2].y)*0.5;
@@ -799,7 +784,7 @@ int main(int argc,char*argv[]){
             SDL_SetRenderDrawColor(renderer,r,g,b,alpha);
         };
 
-        // Horizontal lines
+
         for(int i=0;i<meshN;i++)
             for(int j=0;j<MESH_RES;j++){
                 int i1=i*meshN+j, i2=i*meshN+j+1;
@@ -807,7 +792,7 @@ int main(int argc,char*argv[]){
                 meshColor(i1,i2);
                 SDL_RenderDrawLine(renderer,meshSx[i1],meshSy[i1],meshSx[i2],meshSy[i2]);
             }
-        // Vertical lines
+
         for(int i=0;i<MESH_RES;i++)
             for(int j=0;j<meshN;j++){
                 int i1=i*meshN+j, i2=(i+1)*meshN+j;
@@ -816,7 +801,7 @@ int main(int argc,char*argv[]){
                 SDL_RenderDrawLine(renderer,meshSx[i1],meshSy[i1],meshSx[i2],meshSy[i2]);
             }
 
-        // ──── Trails ────
+        // trails
         if(showTrails){
             SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
             for(const auto&b:bodies){
@@ -837,7 +822,7 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── Flash effects ────
+        // collision flashes
         for(auto&f:flashes){
             double wy=getMeshYAtPoint(f.pos.x,f.pos.y,meshV,meshN,halfM,step)+0.2;
             Vec3 wp(f.pos.x,wy,f.pos.y);
@@ -850,7 +835,7 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── Bodies ────
+        // draw the bodies
         struct BD{int sx,sy;double depth,radius;Color4 color,glow;std::string name;bool valid;bool isBH;bool isSaturn;};
         std::vector<BD> draws(bodies.size());
         for(size_t i=0;i<bodies.size();i++){
@@ -912,7 +897,7 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── Gravity field rings on mesh ────
+        // gravity field indicator rings on the mesh surface
         SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
         for(const auto&b:bodies){
             for(int ring=1;ring<=3;ring++){
@@ -938,7 +923,7 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── HUD (all with shadow for visibility) ────
+        // hud
         // Title
         Color4 titleC={100,210,255,255};
         drawTextShadow(renderer,"SPACETIME 3D",15,12,4,titleC);
@@ -957,7 +942,7 @@ int main(int argc,char*argv[]){
             drawTextShadow(renderer,"PAUSED",WIDTH/2-70,15,4,pC);
         }
 
-        // ──── Body selector panel (right side) ────
+        // body selector panel
         int panelX=WIDTH-260, panelY=10;
         // Panel background
         SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
@@ -1005,7 +990,7 @@ int main(int argc,char*argv[]){
             }
         }
 
-        // ──── Controls hints (bigger, with shadow) ────
+        // controls hints at the bottom
         Color4 hintC={160,180,220,220};
         drawTextShadow(renderer,"ARROWS:ORBIT  WASD:PAN  SCROLL:ZOOM",15,HEIGHT-50,2,hintC);
         drawTextShadow(renderer,"RCLICK:PLACE  TAB:SELECT  SPACE:PAUSE",15,HEIGHT-32,2,hintC);
